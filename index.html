@@ -14,8 +14,10 @@
   expired"; "Tentar de novo" não resolvia. Agora a sessão guarda o refresh_token
   e se renova sozinha (antes de vencer, ao voltar para a aba e, por segurança,
   no 401: renova uma vez e repete). Sem renovação possível ⇒ volta ao login com
-  "Sua sessão expirou. Entre de novo." — nunca o JSON. Downloads, assinaturas,
-  mídia e relatos passam pelo mesmo caminho. Sessão continua só em memória.
+  "Sua sessão expirou. Entre de novo." — nunca o JSON — e a mesma limpeza do Sair.
+  Downloads, assinaturas, mídia, relatos e o log de acesso passam pelo mesmo
+  caminho. Sessão continua só em memória; o refresh fica privado (fora do
+  Dados.sessao). O Sair passa a encerrar a sessão no servidor (scope=local).
   Zero SQL, zero GAS, _headers não muda. Chave de volta: portal_renova = off.
   ══════════════════════════════════════════════════════════════════════
 -->
@@ -979,7 +981,7 @@ function haQuanto(iso){
      Filtrar no front seria a fábrica do próximo vazamento.
    ═══════════════════════════════════════════════════════════════════════════ */
 const Dados = (() => {
-  let sessao = null;    // { token, userId, email, refresh, expiraEm }  (refresh/expiraEm: PORTAL_VNOVO463)
+  let sessao = null;    // { token, userId, email, expiraEm, vidaMs }  (expiraEm/vidaMs: PORTAL_VNOVO463; o refresh mora no REFRESH)
   let empresa = null;   // { id_cliente, nome, cnpj }
 
   /* ══ PORTAL_VNOVO463 · A SESSÃO SE RENOVA SOZINHA (ProperCare-backlog#463) ══
@@ -1003,6 +1005,11 @@ const Dados = (() => {
      o aviso de sessão expirada, nunca o JSON). */
   const RENOVA = { antesS: 300, margemS: 60 };
   let renovando = null, timerRenova = null, aoVencerFn = null, linkPendente = null;
+  /* 🔑 O refresh NÃO fica no objeto `sessao` (que o getter Dados.sessao entrega a
+     qualquer código da página): mora aqui, preso à sessão. Um script estranho na
+     página não leva uma credencial que dura além da aba. */
+  const REFRESH = new WeakMap();
+  const refreshDe = (s) => (s && REFRESH.get(s)) || null;
   function renovaOff(){ try{ return localStorage.getItem('portal_renova') === 'off'; }catch(e){ return false; } }
   function venceEm(j){
     const ei = Number(j && j.expires_in);
@@ -1015,46 +1022,67 @@ const Dados = (() => {
     }catch(e){}
     return 0;
   }
+  /* Antecedência que cabe no tempo de vida do token: com JWT curto (≤ 5 min) o
+     "5 min antes" viraria renovar sem parar — vira a METADE da vida dele. */
+  function antecedencia(seg){
+    const vida = (sessao && sessao.vidaMs) || Infinity;
+    return Math.min(seg * 1000, vida / 2);
+  }
   function erroSessao(){
     const e = new Error('Sua sessão expirou. Entre de novo.');
     e.sessao = true; e.http = 401;
     return e;
   }
+  /* A sessão que pediu não é mais a da tela (Sair, outro login): erro SILENCIOSO —
+     a tela de quem pediu já saiu; ninguém vai ao login por isso. */
+  function erroTrocou(){
+    const e = new Error('A sessão mudou.'); e.sessao = true; e.trocou = true;
+    return e;
+  }
   function vencer(){
     if (!sessao) return;
-    sessao = null; empresa = null;
+    sessao = null; empresa = null; renovando = null;
     clearTimeout(timerRenova); timerRenova = null;
     try{ if (aoVencerFn) aoVencerFn(); }catch(e){}
   }
   function agendarRenova(){
     clearTimeout(timerRenova); timerRenova = null;
-    if (!sessao || !sessao.refresh || !sessao.expiraEm || renovaOff()) return;
-    const ms = Math.max(sessao.expiraEm - Date.now() - RENOVA.antesS * 1000, 5000);
-    timerRenova = setTimeout(() => { tokenFresco(RENOVA.antesS).catch(() => {}); }, Math.min(ms, 2147000000));
+    if (!sessao || !refreshDe(sessao) || !sessao.expiraEm || renovaOff()) return;
+    const ms = Math.max(sessao.expiraEm - Date.now() - antecedencia(RENOVA.antesS), 5000);
+    const s0 = sessao;
+    const id = timerRenova = setTimeout(() => {
+      tokenFresco(RENOVA.antesS).then(() => {
+        if (sessao !== s0 || timerRenova !== id) return;      // renovou (já reagendou) ou a sessão é outra
+        /* não renovou: rede caída (tenta de novo em 1 min) ou o relógio disparou cedo (reagenda) */
+        timerRenova = (s0.expiraEm - Date.now() <= antecedencia(RENOVA.antesS))
+          ? setTimeout(() => agendarRenova(), 60000) : null;
+        if (!timerRenova) agendarRenova();
+      }, () => {});
+    }, Math.min(ms, 2147000000));
   }
   function renovar(){
     if (renovando) return renovando;
     const s0 = sessao;
     if (!s0) return Promise.reject(erroSessao());
-    if (!s0.refresh || renovaOff()){ vencer(); return Promise.reject(erroSessao()); }
+    if (!refreshDe(s0) || renovaOff()){ vencer(); return Promise.reject(erroSessao()); }
     const p = (async () => {
       let r;
       try{
         r = await fetch(CFG.supabase.url + '/auth/v1/token?grant_type=refresh_token', {
           method: 'POST',
           headers: { apikey: CFG.supabase.anonKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: s0.refresh }),
+          body: JSON.stringify({ refresh_token: refreshDe(s0) }),
           signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
         });
       }catch(e){
         const x = new Error('Sem conexão agora. Tente de novo em instantes.'); x.rede = true; throw x;
       }
-      if (sessao !== s0) return sessao ? sessao.token : null;   // saiu ou entrou outro no meio: não mexe
+      if (sessao !== s0) throw erroTrocou();          // saiu ou entrou outro no meio: não mexe e não entrega token alheio
       const j = r.ok ? await r.json().catch(() => null) : null;
       if (j && j.access_token){
         s0.token = j.access_token;                    // no MESMO objeto: quem guardou Dados.sessao vê o novo
-        s0.refresh = j.refresh_token || s0.refresh;
-        s0.expiraEm = venceEm(j);
+        if (j.refresh_token) REFRESH.set(s0, j.refresh_token);
+        s0.expiraEm = venceEm(j); s0.vidaMs = s0.expiraEm ? s0.expiraEm - Date.now() : 0;
         agendarRenova();
         return s0.token;
       }
@@ -1065,26 +1093,32 @@ const Dados = (() => {
       throw erroSessao();
     })();
     renovando = p;
-    p.then(() => { renovando = null; }, () => { renovando = null; });
+    const solta = () => { if (renovando === p) renovando = null; };
+    p.then(solta, solta);
     return p;
   }
   /* O token para a próxima chamada, renovado antes se falta menos de `margemS`. */
   async function tokenFresco(margemS){
     if (!sessao) return null;
-    if (CFG.fonte !== 'supabase' || !sessao.refresh || !sessao.expiraEm || renovaOff()) return sessao.token;
-    if (Date.now() < sessao.expiraEm - (margemS == null ? RENOVA.margemS : margemS) * 1000) return sessao.token;
+    if (CFG.fonte !== 'supabase' || !refreshDe(sessao) || !sessao.expiraEm || renovaOff()) return sessao.token;
+    if (Date.now() < sessao.expiraEm - antecedencia(margemS == null ? RENOVA.margemS : margemS)) return sessao.token;
     try{ return await renovar(); }
     catch(e){ if (e && e.sessao) throw e; return sessao ? sessao.token : null; }   // rede: tenta com o que tem
   }
   /* `fazer(token)` devolve a Response. 401 com sessão ⇒ renova uma vez e repete;
      401 de novo (ou não dá para renovar) ⇒ sessão vencida. */
   async function comSessao(fazer){
+    const s = sessao;
+    const mesma = () => { if (sessao !== s) throw erroTrocou(); };   // Sair/entrar no meio: a resposta não é desta sessão
     const t1 = await tokenFresco();
+    mesma();
     const r = await fazer(t1);
-    if (r.status !== 401 || !sessao || CFG.fonte !== 'supabase') return r;
+    if (r.status !== 401 || !s || CFG.fonte !== 'supabase') return r;
+    mesma();                                 // outra chamada já derrubou a sessão: silêncio, nunca o 401 cru
     const t2 = (sessao.token && sessao.token !== t1) ? sessao.token : await renovar();
+    mesma();
     const r2 = await fazer(t2);
-    if (r2.status === 401){ vencer(); throw erroSessao(); }
+    if (r2.status === 401){ if (sessao === s) vencer(); throw erroSessao(); }
     return r2;
   }
   try{
@@ -1107,7 +1141,8 @@ const Dados = (() => {
       body: opts.corpo ? JSON.stringify(opts.corpo) : undefined,
       signal: AbortSignal.timeout ? AbortSignal.timeout(25000) : undefined
     });
-    const r = sessao ? await comSessao(pedir) : await pedir(null);   // PORTAL_VNOVO463
+    if (!sessao) throw erroSessao();       // PORTAL_VNOVO463: toda leitura daqui é do usuário — sem sessão, nada de chave anônima
+    const r = await comSessao(pedir);
     if (!r.ok) throw new Error('HTTP ' + r.status + ' — ' + (await r.text()).slice(0,160));
     return r.status === 204 ? null : r.json();
   }
@@ -1138,8 +1173,9 @@ const Dados = (() => {
       });
       if (!r.ok) throw new Error('credenciais');
       const j = await r.json();
-      sessao = { token: j.access_token, userId: j.user && j.user.id, email,
-                 refresh: j.refresh_token || null, expiraEm: venceEm(j) };   // PORTAL_VNOVO463
+      sessao = { token: j.access_token, userId: j.user && j.user.id, email, expiraEm: venceEm(j) };   // PORTAL_VNOVO463
+      if (j.refresh_token) REFRESH.set(sessao, j.refresh_token);
+      sessao.vidaMs = sessao.expiraEm ? sessao.expiraEm - Date.now() : 0;
       agendarRenova();
       return sessao;   /* ⚠ o log da entrada é disparado por quem CHAMA (§boot),
                           depois que a empresa ativa existe — logar aqui gravaria
@@ -1278,7 +1314,9 @@ const Dados = (() => {
     usarToken(t){
       sessao = { token:t.token, userId:t.userId, email:t.email };
       if (linkPendente && linkPendente.token === t.token){   // PORTAL_VNOVO463
-        sessao.refresh = linkPendente.refresh; sessao.expiraEm = linkPendente.expiraEm;
+        if (linkPendente.refresh) REFRESH.set(sessao, linkPendente.refresh);
+        sessao.expiraEm = linkPendente.expiraEm;
+        sessao.vidaMs = sessao.expiraEm ? sessao.expiraEm - Date.now() : 0;
       }
       linkPendente = null;
       agendarRenova();
@@ -1286,7 +1324,16 @@ const Dados = (() => {
     },
     get empresa(){ return empresa; },
     setEmpresa(e){ empresa = e; },
-    sair(){ sessao = null; empresa = null; clearTimeout(timerRenova); timerRenova = null; linkPendente = null; },
+    sair(){
+      /* PORTAL_VNOVO463 — o Sair encerra ESTA sessão também no servidor (o refresh
+         deixa de valer); sem esperar resposta, e só a deste aparelho (scope=local). */
+      const s = sessao;
+      if (s && CFG.fonte === 'supabase' && refreshDe(s)){
+        try{ fetch(CFG.supabase.url + '/auth/v1/logout?scope=local', { method: 'POST',
+          headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + s.token } }).catch(() => {}); }catch(e){}
+      }
+      sessao = null; empresa = null; clearTimeout(timerRenova); timerRenova = null; linkPendente = null; renovando = null;
+    },
     /* PORTAL_VNOVO463 — para quem fala com o Supabase fora desta camada
        (assinaturas, mídia, relatos) e para a tela saber que a sessão venceu. */
     tokenFresco: (m) => tokenFresco(m),
@@ -1808,6 +1855,7 @@ async function escolherEmpresa(v){
                      grupo_id:v.grupo_id, grupo_nome:v.grupo_nome });
   CACHE = {}; AREA = '';
   await carregarMarcas();            /* V8 — antes de desenhar o cabeçalho */
+  if (!Dados.sessao) return;         /* PORTAL_VNOVO463: a sessão venceu no meio — o login já está na tela */
   pintarMarcaTopo();
   /* V6 — a linha de LGPD nasce AQUI, não no login: é neste ponto que existe
      empresa ativa, e log sem empresa não responde a pergunta que uma auditoria
@@ -1830,12 +1878,17 @@ $('#btSair').addEventListener('click', () => { Dados.sair(); CACHE = {}; mostrar
 /* PORTAL_VNOVO463 — a sessão venceu e não deu para renovar: volta ao login com
    o aviso, a janela aberta fecha e nenhuma tela mostra o JSON do servidor. */
 Dados.aoVencer(() => {
-  CACHE = {}; AREA = '';
+  AREA = '';
   try{ $('#modal').classList.remove('on'); }catch(e){}
-  mostrar('login');
+  try{ fecharMenu(); }catch(e){}
+  try{ const x = document.getElementById('v17RecX'); if (x) x.click(); }catch(e){}   // a gravação de vídeo fecha e desliga a câmera
+  /* A MESMA limpeza do Sair (CACHE, rascunho de chamado com mídia do V17, contador…):
+     aparelho compartilhado — quem entrar depois não herda nada de quem saiu. */
+  try{ $('#btSair').click(); }catch(e){ CACHE = {}; mostrar('login'); }
   try{ $('#inSenha').value = ''; }catch(e){}
   const err = $('#erroLogin');
   if (err){ err.hidden = false; err.textContent = 'Sua sessão expirou. Entre de novo.'; }
+  try{ ($('#inEmail').value ? $('#inSenha') : $('#inEmail')).focus({ preventScroll: true }); }catch(e){}
 });
 /* Promessa solta que morreu só porque a sessão venceu (ex.: Trocar empresa no
    meio da renovação): o aviso já está no login — o ERRO_V1, registrado depois
@@ -2205,6 +2258,7 @@ function ligarDocs(){
         await Dados.baixarDocumento(b.dataset.doc, b.dataset.nome, preparando);
         Dados.registrarAcesso('abriu_documento', { documento_id: b.dataset.doc, resultado: 200 });
       }catch(e){
+        if (e && e.sessao) return;     // PORTAL_VNOVO463: o login já está na tela (nada de janela por cima)
         /* 🔑 Uma frase por situação, todas escritas para o cliente. O 404 NÃO
            diz "não é seu": diz que não encontrou — a mesma resposta que a
            função dá para documento de outra empresa, de propósito. */
@@ -2704,6 +2758,7 @@ async function _p10Abrir(b){
     const aviso = card && card.querySelector('.sub:last-child');
     if (aviso && /Abra e leia/.test(aviso.textContent)) aviso.remove();
   }catch(e){
+    if (e && e.sessao) return;         // PORTAL_VNOVO463: o login já está na tela (nada de janela por cima)
     modal('Não consegui abrir o documento', e && e.http === 404
       ? '<p>Não encontrei este documento. Ele pode ter sido substituído pela Proper — recarregue a tela.</p>'
       : '<p>O arquivo não pôde ser aberto agora. Tente de novo em instantes.</p>');
@@ -4633,7 +4688,7 @@ async function telaChamadosV17(){
       try{ const r = await v17Rpc('portal_relato_video', { p_id_cliente: emp, p_on: cb.checked });
            if (!r || !r.ok) { cb.checked = !cb.checked; v17Aviso((r && r.erro) || 'Não consegui mudar agora.', true); }
            else v17Aviso(cb.checked ? 'Vídeo liberado nos avisos pela placa.' : 'Vídeo desligado nos avisos pela placa.'); }
-      catch(e){ cb.checked = !cb.checked; v17Aviso('Sem conexão — a alteração NÃO foi gravada.', true); }
+      catch(e){ cb.checked = !cb.checked; if (!(e && e.sessao)) v17Aviso('Sem conexão — a alteração NÃO foi gravada.', true); }   /* PORTAL_VNOVO463 */
       cb.disabled = false;
     };
     main.querySelectorAll('[data-v17conf]').forEach(b => b.onclick = () => v17ConfirmarRelato(relatos.find(r => r.id === b.dataset.v17conf)));

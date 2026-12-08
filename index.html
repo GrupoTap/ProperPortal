@@ -7,6 +7,22 @@
 <meta name="color-scheme" content="light">
 <!--
   ══════════════════════════════════════════════════════════════════════
+  PORTAL_V20 — A SESSÃO SE RENOVA SOZINHA                    08/12/2026
+  ══════════════════════════════════════════════════════════════════════
+  ProperCare-backlog#463. Com o portal aberto mais de ~1 h, o token do Supabase
+  vencia e Andamento, Relatórios e as listas mostravam "HTTP 401 — PGRST303 JWT
+  expired"; "Tentar de novo" não resolvia. Agora a sessão guarda o refresh_token
+  e se renova sozinha (antes de vencer, ao voltar para a aba e, por segurança,
+  no 401: renova uma vez e repete). Sem renovação possível ⇒ volta ao login com
+  "Sua sessão expirou. Entre de novo." — nunca o JSON — e a mesma limpeza do Sair.
+  Downloads, assinaturas, mídia, relatos e o log de acesso passam pelo mesmo
+  caminho. Sessão continua só em memória; o refresh fica privado (fora do
+  Dados.sessao). O Sair passa a encerrar a sessão no servidor (scope=local).
+  Zero SQL, zero GAS, _headers não muda. Chave de volta: portal_renova = off.
+  ══════════════════════════════════════════════════════════════════════
+-->
+<!--
+  ══════════════════════════════════════════════════════════════════════
   PORTAL_V15 — "ABRIR NO SISTEMA" VAI PARA A FICHA DE CELULAR     22/09/2026
   ══════════════════════════════════════════════════════════════════════
   Fernando escaneou a PL-CP-002: o link da equipe abria o PCM de COMPUTADOR
@@ -129,7 +145,7 @@
   PORTAL DO CLIENTE — Proper Compressores                        15/08/2026
   portal.propercompressores.com.br
 
-  build PORTAL_V19 · 16/11/2026
+  build PORTAL_V20 · 16/11/2026
   (contém o PORTAL_V18 · 27/09/2026)
   (contém o PORTAL_V17 · 26/09/2026)
   (contém o PORTAL_V16 · 26/09/2026)
@@ -965,23 +981,168 @@ function haQuanto(iso){
      Filtrar no front seria a fábrica do próximo vazamento.
    ═══════════════════════════════════════════════════════════════════════════ */
 const Dados = (() => {
-  let sessao = null;    // { token, userId, email }
+  let sessao = null;    // { token, userId, email, expiraEm, vidaMs }  (expiraEm/vidaMs: PORTAL_V20; o refresh mora no REFRESH)
   let empresa = null;   // { id_cliente, nome, cnpj }
+
+  /* ══ PORTAL_V20 · A SESSÃO SE RENOVA SOZINHA (ProperCare-backlog#463) ══
+     O access token do Supabase vence em ~1 h. Antes, o portal guardava só ele e
+     jogava fora o refresh_token: passada 1 h, TODA chamada voltava 401
+     `PGRST303 JWT expired` e a tela mostrava o JSON cru. Agora:
+     · a sessão guarda `refresh` e `expiraEm` (em memória, como antes — nada
+       vai para o localStorage);
+     · renova 5 min antes de vencer (relógio), ao voltar para a aba e, antes de
+       cada chamada, se faltar menos de 1 min (`tokenFresco`);
+     · 401 com sessão ⇒ renova UMA vez e repete a chamada (`comSessao`);
+     · refresh recusado (vencido/revogado) ou 401 de novo ⇒ a sessão acaba e o
+       portal volta ao login com "Sua sessão expirou. Entre de novo." — o erro
+       leva `e.sessao = true` e nenhuma tela desenha o JSON;
+     · rede caída na renovação NÃO derruba a sessão: a chamada falha como
+       qualquer falha de rede e a próxima tenta de novo.
+     🔑 Uma renovação por vez (`renovando`): o Supabase troca o refresh_token a
+        cada uso — duas renovações em paralelo com o mesmo refresh seriam
+        "reuso" e derrubariam a sessão.
+     Chave de volta: localStorage portal_renova = off (sem renovação; 401 vira
+     o aviso de sessão expirada, nunca o JSON). */
+  const RENOVA = { antesS: 300, margemS: 60 };
+  let renovando = null, timerRenova = null, aoVencerFn = null, linkPendente = null;
+  /* 🔑 O refresh NÃO fica no objeto `sessao` (que o getter Dados.sessao entrega a
+     qualquer código da página): mora aqui, preso à sessão. Um script estranho na
+     página não leva uma credencial que dura além da aba. */
+  const REFRESH = new WeakMap();
+  const refreshDe = (s) => (s && REFRESH.get(s)) || null;
+  function renovaOff(){ try{ return localStorage.getItem('portal_renova') === 'off'; }catch(e){ return false; } }
+  function venceEm(j){
+    const ei = Number(j && j.expires_in);
+    if (ei > 0) return Date.now() + ei * 1000;            // relativo: imune ao relógio errado do aparelho
+    const ea = Number(j && j.expires_at);
+    if (ea > 0) return ea * 1000;
+    try{
+      const p = JSON.parse(atob(String(j.access_token).split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
+      if (p && p.exp) return p.exp * 1000;
+    }catch(e){}
+    return 0;
+  }
+  /* Antecedência que cabe no tempo de vida do token: com JWT curto (≤ 5 min) o
+     "5 min antes" viraria renovar sem parar — vira a METADE da vida dele. */
+  function antecedencia(seg){
+    const vida = (sessao && sessao.vidaMs) || Infinity;
+    return Math.min(seg * 1000, vida / 2);
+  }
+  function erroSessao(){
+    const e = new Error('Sua sessão expirou. Entre de novo.');
+    e.sessao = true; e.http = 401;
+    return e;
+  }
+  /* A sessão que pediu não é mais a da tela (Sair, outro login): erro SILENCIOSO —
+     a tela de quem pediu já saiu; ninguém vai ao login por isso. */
+  function erroTrocou(){
+    const e = new Error('A sessão mudou.'); e.sessao = true; e.trocou = true;
+    return e;
+  }
+  function vencer(){
+    if (!sessao) return;
+    sessao = null; empresa = null; renovando = null;
+    clearTimeout(timerRenova); timerRenova = null;
+    try{ if (aoVencerFn) aoVencerFn(); }catch(e){}
+  }
+  function agendarRenova(){
+    clearTimeout(timerRenova); timerRenova = null;
+    if (!sessao || !refreshDe(sessao) || !sessao.expiraEm || renovaOff()) return;
+    const ms = Math.max(sessao.expiraEm - Date.now() - antecedencia(RENOVA.antesS), 5000);
+    const s0 = sessao;
+    const id = timerRenova = setTimeout(() => {
+      tokenFresco(RENOVA.antesS).then(() => {
+        if (sessao !== s0 || timerRenova !== id) return;      // renovou (já reagendou) ou a sessão é outra
+        /* não renovou: rede caída (tenta de novo em 1 min) ou o relógio disparou cedo (reagenda) */
+        timerRenova = (s0.expiraEm - Date.now() <= antecedencia(RENOVA.antesS))
+          ? setTimeout(() => agendarRenova(), 60000) : null;
+        if (!timerRenova) agendarRenova();
+      }, () => {});
+    }, Math.min(ms, 2147000000));
+  }
+  function renovar(){
+    if (renovando) return renovando;
+    const s0 = sessao;
+    if (!s0) return Promise.reject(erroSessao());
+    if (!refreshDe(s0) || renovaOff()){ vencer(); return Promise.reject(erroSessao()); }
+    const p = (async () => {
+      let r;
+      try{
+        r = await fetch(CFG.supabase.url + '/auth/v1/token?grant_type=refresh_token', {
+          method: 'POST',
+          headers: { apikey: CFG.supabase.anonKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: refreshDe(s0) }),
+          signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
+        });
+      }catch(e){
+        const x = new Error('Sem conexão agora. Tente de novo em instantes.'); x.rede = true; throw x;
+      }
+      if (sessao !== s0) throw erroTrocou();          // saiu ou entrou outro no meio: não mexe e não entrega token alheio
+      const j = r.ok ? await r.json().catch(() => null) : null;
+      if (j && j.access_token){
+        s0.token = j.access_token;                    // no MESMO objeto: quem guardou Dados.sessao vê o novo
+        if (j.refresh_token) REFRESH.set(s0, j.refresh_token);
+        s0.expiraEm = venceEm(j); s0.vidaMs = s0.expiraEm ? s0.expiraEm - Date.now() : 0;
+        agendarRenova();
+        return s0.token;
+      }
+      if (r.status === 429 || r.status >= 500){       // o Auth fora do ar não é sessão vencida
+        const x = new Error('Sem conexão agora. Tente de novo em instantes.'); x.rede = true; throw x;
+      }
+      vencer();                                       // 400/401/403: refresh vencido, usado ou revogado
+      throw erroSessao();
+    })();
+    renovando = p;
+    const solta = () => { if (renovando === p) renovando = null; };
+    p.then(solta, solta);
+    return p;
+  }
+  /* O token para a próxima chamada, renovado antes se falta menos de `margemS`. */
+  async function tokenFresco(margemS){
+    if (!sessao) return null;
+    if (CFG.fonte !== 'supabase' || !refreshDe(sessao) || !sessao.expiraEm || renovaOff()) return sessao.token;
+    if (Date.now() < sessao.expiraEm - antecedencia(margemS == null ? RENOVA.margemS : margemS)) return sessao.token;
+    try{ return await renovar(); }
+    catch(e){ if (e && e.sessao) throw e; return sessao ? sessao.token : null; }   // rede: tenta com o que tem
+  }
+  /* `fazer(token)` devolve a Response. 401 com sessão ⇒ renova uma vez e repete;
+     401 de novo (ou não dá para renovar) ⇒ sessão vencida. */
+  async function comSessao(fazer){
+    const s = sessao;
+    const mesma = () => { if (sessao !== s) throw erroTrocou(); };   // Sair/entrar no meio: a resposta não é desta sessão
+    const t1 = await tokenFresco();
+    mesma();
+    const r = await fazer(t1);
+    if (r.status !== 401 || !s || CFG.fonte !== 'supabase') return r;
+    mesma();                                 // outra chamada já derrubou a sessão: silêncio, nunca o 401 cru
+    const t2 = (sessao.token && sessao.token !== t1) ? sessao.token : await renovar();
+    mesma();
+    const r2 = await fazer(t2);
+    if (r2.status === 401){ if (sessao === s) vencer(); throw erroSessao(); }
+    return r2;
+  }
+  try{
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') tokenFresco(RENOVA.antesS).catch(() => {});
+    });
+  }catch(e){}
 
   /* ── implementação Supabase (PostgREST) ─────────────────────────────── */
   async function sbFetch(caminho, opts){
     opts = opts || {};
-    const r = await fetch(CFG.supabase.url + '/rest/v1/' + caminho, {
+    const pedir = (tk) => fetch(CFG.supabase.url + '/rest/v1/' + caminho, {
       method: opts.metodo || 'GET',
       headers: Object.assign({
         apikey: CFG.supabase.anonKey,
-        Authorization: 'Bearer ' + (sessao ? sessao.token : CFG.supabase.anonKey),
+        Authorization: 'Bearer ' + (tk || CFG.supabase.anonKey),
         'Content-Type': 'application/json',
         'Accept-Profile': 'public'
       }, opts.headers || {}),
       body: opts.corpo ? JSON.stringify(opts.corpo) : undefined,
       signal: AbortSignal.timeout ? AbortSignal.timeout(25000) : undefined
     });
+    if (!sessao) throw erroSessao();       // PORTAL_V20: toda leitura daqui é do usuário — sem sessão, nada de chave anônima
+    const r = await comSessao(pedir);
     if (!r.ok) throw new Error('HTTP ' + r.status + ' — ' + (await r.text()).slice(0,160));
     return r.status === 204 ? null : r.json();
   }
@@ -1012,7 +1173,10 @@ const Dados = (() => {
       });
       if (!r.ok) throw new Error('credenciais');
       const j = await r.json();
-      sessao = { token: j.access_token, userId: j.user && j.user.id, email };
+      sessao = { token: j.access_token, userId: j.user && j.user.id, email, expiraEm: venceEm(j) };   // PORTAL_V20
+      if (j.refresh_token) REFRESH.set(sessao, j.refresh_token);
+      sessao.vidaMs = sessao.expiraEm ? sessao.expiraEm - Date.now() : 0;
+      agendarRenova();
       return sessao;   /* ⚠ o log da entrada é disparado por quem CHAMA (§boot),
                           depois que a empresa ativa existe — logar aqui gravaria
                           id_cliente vazio em toda linha. */
@@ -1051,8 +1215,14 @@ const Dados = (() => {
        edição do template. O portal aceita as DUAS, para não depender de qual
        delas o dashboard resolveu mandar naquele dia. */
     async trocarLink(p){
-      if (p.access_token) return p.access_token;
+      /* PORTAL_V20 — o refresh do link fica guardado para o usarToken: sem
+         ele, quem entra pelo convite cairia no login 1 h depois. */
+      if (p.access_token){
+        linkPendente = { token: p.access_token, refresh: p.refresh_token || null, expiraEm: venceEm(p) };
+        return p.access_token;
+      }
       const j = await sbAuth('verify', { type:p.type, token_hash:p.token_hash });
+      linkPendente = { token: j.access_token, refresh: j.refresh_token || null, expiraEm: venceEm(j) };
       return j.access_token;
     },
     async definirSenha(token, senha){
@@ -1141,10 +1311,34 @@ const Dados = (() => {
     get sessao(){ return sessao; },
     /* Entrar direto com o token do convite, sem pedir a senha que a pessoa
        acabou de criar. */
-    usarToken(t){ sessao = { token:t.token, userId:t.userId, email:t.email }; return sessao; },
+    usarToken(t){
+      sessao = { token:t.token, userId:t.userId, email:t.email };
+      if (linkPendente && linkPendente.token === t.token){   // PORTAL_V20
+        if (linkPendente.refresh) REFRESH.set(sessao, linkPendente.refresh);
+        sessao.expiraEm = linkPendente.expiraEm;
+        sessao.vidaMs = sessao.expiraEm ? sessao.expiraEm - Date.now() : 0;
+      }
+      linkPendente = null;
+      agendarRenova();
+      return sessao;
+    },
     get empresa(){ return empresa; },
     setEmpresa(e){ empresa = e; },
-    sair(){ sessao = null; empresa = null; },
+    sair(){
+      /* PORTAL_V20 — o Sair encerra ESTA sessão também no servidor (o refresh
+         deixa de valer); sem esperar resposta, e só a deste aparelho (scope=local). */
+      const s = sessao;
+      if (s && CFG.fonte === 'supabase' && refreshDe(s)){
+        try{ fetch(CFG.supabase.url + '/auth/v1/logout?scope=local', { method: 'POST',
+          headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + s.token } }).catch(() => {}); }catch(e){}
+      }
+      sessao = null; empresa = null; clearTimeout(timerRenova); timerRenova = null; linkPendente = null; renovando = null;
+    },
+    /* PORTAL_V20 — para quem fala com o Supabase fora desta camada
+       (assinaturas, mídia, relatos) e para a tela saber que a sessão venceu. */
+    tokenFresco: (m) => tokenFresco(m),
+    comSessao: (f) => comSessao(f),
+    aoVencer(fn){ aoVencerFn = fn; },
     login: (e,s) => impl().login(e,s),
     trocarLink: (p) => impl().trocarLink(p),
     definirSenha: (t,se) => impl().definirSenha(t,se),
@@ -1194,15 +1388,17 @@ const Dados = (() => {
       if (CFG.fonte !== 'supabase') throw new Error('demo');
       if (!sessao || !sessao.token) throw new Error('sessao');
 
-      const pedir = () => fetch(CFG.supabase.url + '/functions/v1/anexo/' + encodeURIComponent(id), {
+      /* PORTAL_V20 — o 401 agora tenta renovar a sessão antes (comSessao);
+         sessão vencida de verdade sai como e.sessao e NÃO entra na repetição. */
+      const pedir = () => comSessao(tk => fetch(CFG.supabase.url + '/functions/v1/anexo/' + encodeURIComponent(id), {
         method: 'GET',
-        headers: { Authorization: 'Bearer ' + sessao.token, apikey: CFG.supabase.anonKey }
-      });
+        headers: { Authorization: 'Bearer ' + tk, apikey: CFG.supabase.anonKey }
+      }));
       const TRANSITORIO = [502, 503, 504, 546];
       let r = null, falhaRede = null;
       for (let tentativa = 1; tentativa <= 2; tentativa++){
         r = null; falhaRede = null;
-        try { r = await pedir(); } catch (e) { falhaRede = e; }
+        try { r = await pedir(); } catch (e) { if (e && e.sessao) throw e; falhaRede = e; }
         if (r && r.ok) break;
         const repete = !r || TRANSITORIO.indexOf(r.status) >= 0;
         if (!repete || tentativa === 2) break;
@@ -1244,20 +1440,23 @@ const Dados = (() => {
       if (!CFG.logAcesso || CFG.fonte !== 'supabase') return;
       if (!sessao || !sessao.userId) return;
       try{
-        fetch(CFG.supabase.url + '/rest/v1/portal_acesso_log', {
+        /* PORTAL_V20 — a linha é montada AGORA; o token, renovado se preciso,
+           sem `await` no caminho da tela (a promessa corre solta e engole erro). */
+        const linha = JSON.stringify([Object.assign({
+          user_id: sessao.userId,
+          id_cliente: empresa && empresa.id_cliente,
+          evento: String(evento || '').slice(0, 60)
+        }, extra || {})]);
+        tokenFresco().then(tk => tk && fetch(CFG.supabase.url + '/rest/v1/portal_acesso_log', {
           method: 'POST',
           headers: {
             apikey: CFG.supabase.anonKey,
-            Authorization: 'Bearer ' + sessao.token,
+            Authorization: 'Bearer ' + tk,
             'Content-Type': 'application/json',
             Prefer: 'return=minimal'
           },
-          body: JSON.stringify([Object.assign({
-            user_id: sessao.userId,
-            id_cliente: empresa && empresa.id_cliente,
-            evento: String(evento || '').slice(0, 60)
-          }, extra || {})])
-        }).catch(() => {});
+          body: linha
+        })).catch(() => {});
       }catch(e){ /* silêncio proposital */ }
     }
   };
@@ -1519,7 +1718,8 @@ function paramsDoLink(){
   if (!tipo || ['invite','recovery','signup'].indexOf(tipo) < 0) return null;
   const at = pega('access_token'), th = pega('token_hash') || pega('token');
   if (!at && !th) return null;
-  return { type: tipo, access_token: at, token_hash: th };
+  return { type: tipo, access_token: at, token_hash: th,
+           refresh_token: pega('refresh_token'), expires_in: pega('expires_in') };   // PORTAL_V20
 }
 /* ⚠ O token sai da barra de endereços assim que é lido: link de convite em
    histórico de navegador compartilhado é acesso de graça para o próximo. */
@@ -1655,6 +1855,7 @@ async function escolherEmpresa(v){
                      grupo_id:v.grupo_id, grupo_nome:v.grupo_nome });
   CACHE = {}; AREA = '';
   await carregarMarcas();            /* V8 — antes de desenhar o cabeçalho */
+  if (!Dados.sessao) return;         /* PORTAL_V20: a sessão venceu no meio — o login já está na tela */
   pintarMarcaTopo();
   /* V6 — a linha de LGPD nasce AQUI, não no login: é neste ponto que existe
      empresa ativa, e log sem empresa não responde a pergunta que uma auditoria
@@ -1674,6 +1875,27 @@ $('#btMenu').addEventListener('click', () => {
 });
 function fecharMenu(){ $('#nav').classList.remove('on'); $('#btMenu').setAttribute('aria-expanded','false'); }
 $('#btSair').addEventListener('click', () => { Dados.sair(); CACHE = {}; mostrar('login'); });
+/* PORTAL_V20 — a sessão venceu e não deu para renovar: volta ao login com
+   o aviso, a janela aberta fecha e nenhuma tela mostra o JSON do servidor. */
+Dados.aoVencer(() => {
+  AREA = '';
+  try{ $('#modal').classList.remove('on'); }catch(e){}
+  try{ fecharMenu(); }catch(e){}
+  try{ const x = document.getElementById('v17RecX'); if (x) x.click(); }catch(e){}   // a gravação de vídeo fecha e desliga a câmera
+  /* A MESMA limpeza do Sair (CACHE, rascunho de chamado com mídia do V17, contador…):
+     aparelho compartilhado — quem entrar depois não herda nada de quem saiu. */
+  try{ $('#btSair').click(); }catch(e){ CACHE = {}; mostrar('login'); }
+  try{ $('#inSenha').value = ''; }catch(e){}
+  const err = $('#erroLogin');
+  if (err){ err.hidden = false; err.textContent = 'Sua sessão expirou. Entre de novo.'; }
+  try{ ($('#inEmail').value ? $('#inSenha') : $('#inEmail')).focus({ preventScroll: true }); }catch(e){}
+});
+/* Promessa solta que morreu só porque a sessão venceu (ex.: Trocar empresa no
+   meio da renovação): o aviso já está no login — o ERRO_V1, registrado depois
+   deste, não repete em toast vermelho. Qualquer outro erro segue para ele. */
+window.addEventListener('unhandledrejection', (ev) => {
+  if (ev && ev.reason && ev.reason.sessao){ ev.preventDefault(); ev.stopImmediatePropagation(); }
+});
 $('#btTrocar').addEventListener('click', async () => {
   desenharEmpresas(await Dados.empresas()); mostrar('empresa'); fecharMenu();
 });
@@ -1691,6 +1913,7 @@ async function irPara(v){
     if (v === 'chamados')   await telaChamados();
     if (v === 'assinaturas' && typeof telaAssinaturas === 'function') await telaAssinaturas();   // V10
   }catch(e){
+    if (e && e.sessao) return;    // PORTAL_V20: o login já está na tela com o aviso
     $('#main').innerHTML = '<div class="hd"><h1>' + rotuloVista(v) + '</h1></div>' +
       '<div class="erro">Não consegui carregar agora. ' + esc(e.message) +
       '<br><button class="btn gh sm" style="margin-top:9px" onclick="irPara(\'' + v + '\')">Tentar de novo</button></div>';
@@ -2035,6 +2258,7 @@ function ligarDocs(){
         await Dados.baixarDocumento(b.dataset.doc, b.dataset.nome, preparando);
         Dados.registrarAcesso('abriu_documento', { documento_id: b.dataset.doc, resultado: 200 });
       }catch(e){
+        if (e && e.sessao) return;     // PORTAL_V20: o login já está na tela (nada de janela por cima)
         /* 🔑 Uma frase por situação, todas escritas para o cliente. O 404 NÃO
            diz "não é seu": diz que não encontrou — a mesma resposta que a
            função dá para documento de outra empresa, de propósito. */
@@ -2439,32 +2663,33 @@ async function _p10Pode(){
   if (CFG.fonte !== 'supabase') return !!(window.PORTAL_MOCK && window.PORTAL_MOCK.assinaturas);
   const sess = Dados.sessao; if (!sess || !sess.token) return false;
   try{
-    const r = await fetch(CFG.supabase.url + '/rest/v1/rpc/portal_pode_assinar_algum', {
+    const r = await Dados.comSessao(tk => fetch(CFG.supabase.url + '/rest/v1/rpc/portal_pode_assinar_algum', {   // PORTAL_V20
       method: 'POST', body: '{}',
-      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + sess.token, 'Content-Type': 'application/json', 'Accept-Profile': 'public' } });
+      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json', 'Accept-Profile': 'public' } }));
     if (!r.ok) return false;          // SQL da rodada ainda não rodou ⇒ o menu simplesmente não aparece
     return (await r.json()) === true;
   }catch(e){ return false; }
 }
 async function _p10Lista(){
   if (CFG.fonte !== 'supabase') return JSON.parse(JSON.stringify((window.PORTAL_MOCK && window.PORTAL_MOCK.assinaturas) || []));
-  const sess = Dados.sessao;
-  const r = await fetch(CFG.supabase.url + '/rest/v1/portal_v_assinatura?select=*&order=pedido_em.desc', {
-    headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + sess.token, 'Accept-Profile': 'public' } });
+  const r = await Dados.comSessao(tk => fetch(CFG.supabase.url + '/rest/v1/portal_v_assinatura?select=*&order=pedido_em.desc', {   // PORTAL_V20
+    headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + tk, 'Accept-Profile': 'public' } }));
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const l = await r.json();
   const emp = Dados.empresa && Dados.empresa.id_cliente;
   return (l || []).filter(p => !emp || !p.id_cliente || p.id_cliente === emp);
 }
 async function _p10Assinar(corpo){
-  const sess = Dados.sessao;
   let r = null, j = {};
   try{
-    r = await fetch(CFG.edgeDocumento + '/assinar', {
+    r = await Dados.comSessao(tk => fetch(CFG.edgeDocumento + '/assinar', {   // PORTAL_V20
       method: 'POST', body: JSON.stringify(corpo),
-      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + (sess && sess.token), 'Content-Type': 'application/json' } });
+      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' } }));
     j = await r.json().catch(() => ({}));
-  }catch(e){ return { status: 0, j: { error: 'Sem conexão agora. Tente de novo em instantes.' } }; }
+  }catch(e){
+    if (e && e.sessao) return { status: 401, j: {} };        // o login já está na tela com o aviso
+    return { status: 0, j: { error: 'Sem conexão agora. Tente de novo em instantes.' } };
+  }
   return { status: r.status, j: j || {} };
 }
 
@@ -2533,6 +2758,7 @@ async function _p10Abrir(b){
     const aviso = card && card.querySelector('.sub:last-child');
     if (aviso && /Abra e leia/.test(aviso.textContent)) aviso.remove();
   }catch(e){
+    if (e && e.sessao) return;         // PORTAL_V20: o login já está na tela (nada de janela por cima)
     modal('Não consegui abrir o documento', e && e.http === 404
       ? '<p>Não encontrei este documento. Ele pode ter sido substituído pela Proper — recarregue a tela.</p>'
       : '<p>O arquivo não pôde ser aberto agora. Tente de novo em instantes.</p>');
@@ -3877,13 +4103,16 @@ function v17Aviso(msg, erro){
 
 async function v17Rpc(nome, args, opts){
   opts = opts || {};
-  const bearer = (!opts.anon && Dados.sessao && Dados.sessao.token) ? Dados.sessao.token : CFG.supabase.anonKey;
-  const r = await fetch(CFG.supabase.url + '/rest/v1/rpc/' + nome, {
+  const pedir = (bearer) => fetch(CFG.supabase.url + '/rest/v1/rpc/' + nome, {
     method: 'POST',
     headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
     body: JSON.stringify(args || {}),
     signal: (AbortSignal.timeout ? AbortSignal.timeout(opts.ms || 25000) : undefined)
   });
+  /* PORTAL_V20 — com sessão, o token se renova (e o 401 tenta renovar uma vez); anônimo segue igual. */
+  const r = (!opts.anon && Dados.sessao && Dados.sessao.token)
+    ? await Dados.comSessao(tk => pedir(tk))
+    : await pedir(CFG.supabase.anonKey);
   const txt = await r.text();
   let j = null; try{ j = txt ? JSON.parse(txt) : null; }catch(e){ j = null; }
   if (!r.ok){ const e = new Error((j && (j.message || j.hint)) || ('HTTP ' + r.status)); e.http = r.status; throw e; }
@@ -3907,9 +4136,10 @@ async function v17Assinar(paths){
   paths = (paths || []).filter(Boolean);
   if (!paths.length || !Dados.sessao) return out;
   try{
+    const tk = await Dados.tokenFresco();   // PORTAL_V20
     const r = await fetch(CFG.supabase.url + '/storage/v1/object/sign/portal-midia', {
       method: 'POST',
-      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + Dados.sessao.token, 'Content-Type': 'application/json' },
+      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' },
       body: JSON.stringify({ expiresIn: 3600, paths: paths })
     });
     const j = await r.json();
@@ -4063,7 +4293,7 @@ async function v17EnviarMidias(alvo, id, token, itens, pintar){
       const rs = await v17Rpc('portal_midia_reservar', { p_alvo: alvo, p_id: id, p_token: token || null, p_tipo: it.tipo,
         p_mime: it.mime, p_bytes: it.blob.size, p_duracao: it.duracao == null ? null : it.duracao }, { anon: anon });
       if (!rs || !rs.ok) throw new Error((rs && rs.erro) || 'O servidor recusou o arquivo.');
-      await v17Subir(rs.path, it.blob, it.mime, anon ? CFG.supabase.anonKey : Dados.sessao.token, p => { it.pct = p; pintar && pintar(); });
+      await v17Subir(rs.path, it.blob, it.mime, anon ? CFG.supabase.anonKey : await Dados.tokenFresco(), p => { it.pct = p; pintar && pintar(); });   // PORTAL_V20
       const cf = await v17Rpc('portal_midia_confirmar', { p_id: rs.id, p_token: token || null }, { anon: anon });
       if (!cf || !cf.ok) throw new Error((cf && cf.erro) || 'O arquivo subiu, mas não consegui confirmar. Tente de novo.');
       it.st = 'ok'; it.pct = 1;
@@ -4458,7 +4688,7 @@ async function telaChamadosV17(){
       try{ const r = await v17Rpc('portal_relato_video', { p_id_cliente: emp, p_on: cb.checked });
            if (!r || !r.ok) { cb.checked = !cb.checked; v17Aviso((r && r.erro) || 'Não consegui mudar agora.', true); }
            else v17Aviso(cb.checked ? 'Vídeo liberado nos avisos pela placa.' : 'Vídeo desligado nos avisos pela placa.'); }
-      catch(e){ cb.checked = !cb.checked; v17Aviso('Sem conexão — a alteração NÃO foi gravada.', true); }
+      catch(e){ cb.checked = !cb.checked; if (!(e && e.sessao)) v17Aviso('Sem conexão — a alteração NÃO foi gravada.', true); }   /* PORTAL_V20 */
       cb.disabled = false;
     };
     main.querySelectorAll('[data-v17conf]').forEach(b => b.onclick = () => v17ConfirmarRelato(relatos.find(r => r.id === b.dataset.v17conf)));

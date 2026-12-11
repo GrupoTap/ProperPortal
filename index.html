@@ -36,7 +36,7 @@
   ══════════════════════════════════════════════════════════════════════
   PORTAL_V14 — A MÁQUINA LOCADA NO PARQUE DO CLIENTE              22/09/2026
   ══════════════════════════════════════════════════════════════════════
-  Pedido do Fernando: a Localiza Barueri aluga 2 compressores e 1 secador
+  Pedido do Fernando: o Cliente D aluga 2 compressores e 1 secador
   da Proper Locação; os responsáveis dela têm de ver, no parque deles, as
   máquinas próprias E as nossas, com um selo dizendo que são locadas.
   · O SQL da rodada (frota_custodia + portal_maquinas_em_posse) faz a
@@ -89,7 +89,7 @@
   ══════════════════════════════════════════════════════════════════════
   PORTAL_V17 — RELATO PELA PLACA · FOTO/VÍDEO NO CHAMADO · CRACHÁ   26/09/2026
   ══════════════════════════════════════════════════════════════════════
-  Sugestão da Localiza Barueri + ressalva do Fernando na tela M1 ("é uma
+  Sugestão do Cliente D + ressalva do Fernando na tela M1 ("é uma
   porta que o cliente tem pra tentar entrar no nosso sistema interno").
   · O link da equipe na tela de entrada SAIU, e o endereço interno
     não existe mais neste arquivo. O celular da equipe é reconhecido por um
@@ -213,7 +213,7 @@
   build PORTAL_V9 · 10/09/2026
   V9 — O LAUDO QUE NÃO BAIXAVA NA PRIMEIRA, E O OLHO NA SENHA. Feito em cima do V8.
 
-       Relato do Fernando (10/09, OS PGP-2026-0059): na ficha da máquina os
+       Relato do Fernando (10/09, OS PGP-2026-NNNN): na ficha da máquina os
        laudos não baixavam ("O arquivo não pôde ser baixado agora"); em
        Relatórios, os MESMOS laudos baixavam.
 
@@ -328,7 +328,7 @@
        (`const M = () => window.PORTAL_MOCK`) e, com a origem apontada para o
        Supabase, ele nunca é chamado —, mas SEM o arquivo dá 404 no console de
        todo cliente, e COM o arquivo publicaria nomes de clientes reais
-       (SORRAG, Aluminas) e as senhas de demonstração. Zero lógica tocada, nenhum id/função/rota
+       (Cliente A, Cliente H) e as senhas de demonstração. Zero lógica tocada, nenhum id/função/rota
        renomeado: a mudança é de DEPLOY.
        ⚠ A `bancada.mjs` continua rodando contra o V4 de
        `00_EM_ABERTO/NEWFILE_PORTAL_APP/` (ela precisa do mock). Quem confere
@@ -364,7 +364,7 @@
     política `p_chamado_ins` RECUSA o insert — o botão nunca teria funcionado.
 
   🔑 DECISÕES QUE ESTE ARQUIVO CARREGA (medidas em 15/08 no sistema vivo):
-  · O discriminador é `id_cliente`, nunca CNPJ — SORRAG Matriz e Filial são
+  · O discriminador é `id_cliente`, nunca CNPJ — Cliente A Matriz e Filial são
     dois clientes com o MESMO CNPJ. Por isso o seletor de empresa lista por id.
   · A etapa do kanban vem PRONTA do banco (`portal_v_os.etapa`), derivada do
     pipeline sobre duas camadas. O front não interpreta fase interna — se
@@ -760,7 +760,7 @@ table.fl td{padding:4px 6px;border:1px solid #ccc;vertical-align:top}
 
 <!-- ══ 2 · SELETOR DE EMPRESA ══════════════════════════════════════════ -->
 <!-- Só aparece para quem tem mais de um cliente vinculado. É o caso real
-     medido: SORRAG Matriz e Filial, dois clientes com o MESMO CNPJ. -->
+     medido: Cliente A Matriz e Filial, dois clientes com o MESMO CNPJ. -->
 <section class="gate" id="telaEmpresa" hidden>
   <div class="gcard">
     <div class="marca-gate">
@@ -1602,7 +1602,7 @@ function imgMarca(marca, classe){
 }
 
 /* O nome que o portal usa para a empresa ativa: o de exibição da marca, quando
-   houver — é para isso que ele existe ("SORRAG - Matriz (Betoneiras)" não é
+   houver — é para isso que ele existe ("Cliente A - Matriz (Betoneiras)" não é
    nome de tela). */
 function nomeDaEmpresa(){
   const e = Dados.empresa || {};
@@ -1841,7 +1841,7 @@ function desenharEmpresas(vin){
   }).join('');
   $$('#listaEmpresas .ecard').forEach(b => b.addEventListener('click',
     () => { escolherEmpresa(vin[+b.dataset.i]); }));
-  /* ⚠ Duas empresas com o MESMO CNPJ é caso real (SORRAG Matriz × Filial), e a
+  /* ⚠ Duas empresas com o MESMO CNPJ é caso real (Cliente A Matriz × Filial), e a
      `portal_v_cliente` NÃO expõe CNPJ de propósito. Quem desempata agora é o
      nome em destaque, com grupo e cidade/UF como coadjuvantes — o que, para
      matriz × filial, distingue melhor do que o CNPJ (que é o mesmo). */
@@ -2624,8 +2624,8 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#modal').
     const s = $('#selo');
     s.hidden = false;
     s.textContent = 'DEMONSTRAÇÃO · dados fictícios · nada vem de produção';
-    $('#inEmail').value = 'marcelo@sorrag.com.br';
-    $('#inSenha').value = 'Proper2026';
+    $('#inEmail').value = 'contato@example.com';
+    $('#inSenha').value = '';
     $('#btTrocar').hidden = false;
   }
 })();
@@ -4053,7 +4053,7 @@ function _v14AbrirPedido(){
 <script>
 /* ═══════════════════════════════════════════════════════════════════════════
    §V17 · RELATO PELA PLACA · FOTO/VÍDEO NO CHAMADO · CRACHÁ DA EQUIPE
-   26/09/2026 — sugestão da Localiza Barueri + ressalva do Fernando na tela M1.
+   26/09/2026 — sugestão do Cliente D + ressalva do Fernando na tela M1.
 
    1. CRACHÁ. O ProperHub (v26), ao logar no celular, manda o técnico até aqui
       com #equipe=<token>. O token vai para o localStorage DESTE domínio; o banco

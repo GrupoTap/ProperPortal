@@ -6,6 +6,17 @@
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light">
 <!--
+  ══════════════════════════════════════════════════════════════════
+  PORTAL_VNOVO535 — "NÃO CONCORDO" NO TERMO DE DESMONTAGEM   27/12/2026
+  ══════════════════════════════════════════════════════════════════
+  ProperCare-backlog#535. Em Assinaturas, o termo de desmontagem que espera o
+  cliente ganha "Não concordo", com o motivo opcional. A recusa vai para o banco
+  (rpc portal_assinatura_recusar), o pedido sai da lista e quem enviou fica
+  sabendo. Os outros documentos não mudam. Zero GAS, _headers não muda. O SQL
+  da issue roda ANTES do merge.
+  ══════════════════════════════════════════════════════════════════
+-->
+<!--
   ══════════════════════════════════════════════════════════════════════
   PORTAL_V20 — A SESSÃO SE RENOVA SOZINHA                    08/12/2026
   ══════════════════════════════════════════════════════════════════════
@@ -2651,7 +2662,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#modal').
 CFG.assinaturas = true;
 CFG.edgeDocumento = CFG.supabase.url + '/functions/v1/documento';
 
-const P10 = { pode: false, lista: [], abertos: {}, pend: null, desenhou: false };
+const P10 = { pode: false, lista: [], abertos: {}, pend: null, desenhou: false, recusa: new Map() };   // recusa: pedido → o motivo que está sendo escrito (#535)
 const P10_TIPO = { termo_desmontagem: 'Termo de Desmontagem', entrega_tecnica: 'Termo de Entrega Técnica', orcamento: 'Orçamento', outro: 'Documento' };
 function _p10EhOrcamento(d){
   return String((d && d.categoria) || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').indexOf('pdf_orcamento') === 0;
@@ -2693,6 +2704,22 @@ async function _p10Assinar(corpo){
   return { status: r.status, j: j || {} };
 }
 
+// PORTAL_VNOVO535 — a recusa do termo de desmontagem: o banco confere quem pode (os mesmos logins que assinam)
+async function _p10Recusar(id, motivo){
+  let r = null, j = {};
+  try{
+    r = await Dados.comSessao(tk => fetch(CFG.supabase.url + '/rest/v1/rpc/portal_assinatura_recusar', {
+      method: 'POST', body: JSON.stringify({ p_id: id, p_motivo: motivo || null }),
+      headers: { apikey: CFG.supabase.anonKey, Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json', 'Accept-Profile': 'public', 'Content-Profile': 'public' } }));
+    j = await r.json().catch(() => ({}));
+  }catch(e){
+    if (e && e.sessao) return { status: 401, j: {} };        // o login já está na tela com o aviso
+    return { status: 0, j: { erro: 'Sem conexão agora. Tente de novo em instantes.' } };
+  }
+  return { status: r.status, j: j || {} };
+}
+function _p10Recusado(p){ return /^Recusado pelo cliente/.test(String((p && p.motivo_cancelamento) || '')); }
+
 /* ── o menu e o contador ────────────────────────────────────────────────── */
 async function _p10AtualizarMenu(){
   const b = document.getElementById('navAssin');
@@ -2725,8 +2752,10 @@ async function telaAssinaturas(){
       '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
         '<button class="btn gh sm" style="width:auto" data-p10abrir="' + esc(p.documento_id) + '" data-nome="' + esc(p.documento_nome || 'documento.pdf') + '">1 · Abrir o documento</button>' +
         '<button class="btn sm" style="width:auto" data-p10assinar="' + esc(p.id) + '"' + (aberto ? '' : ' disabled title="Abra o documento antes"') + '>2 · ' + verbo + '</button>' +
+        (p.tipo === 'termo_desmontagem' ? '<button class="btn gh sm" style="width:auto" data-p10nao="' + esc(p.id) + '" aria-expanded="' + P10.recusa.has(p.id) + '">Não concordo</button>' : '') +
       '</div>' +
       (aberto ? '' : '<div class="sub" style="margin-top:6px">Abra e leia o documento antes de ' + verbo.toLowerCase() + '.</div>') +
+      (P10.recusa.has(p.id) ? _p10RecusaHtml(p) : '') +
     '</div>';
   };
   $('#main').innerHTML = await cabecalho('Assinaturas',
@@ -2738,12 +2767,56 @@ async function telaAssinaturas(){
       '<span class="dt">' + (p.acao === 'aprovar' ? 'Aprovado' : 'Assinado') + ' por ' + esc(p.assinante_nome || p.assinado_email || '') + ' em ' + esc(dt(p.assinado_em)) + ' · OS ' + esc(p.os_numero || '') + '</span></span>' +
       (p.documento_assinado_id ? '<button class="btn gh sm" data-doc="' + esc(p.documento_assinado_id) + '" data-nome="' + esc('assinado-' + (p.documento_nome || 'documento.pdf')) + '">Baixar</button>' : '') +
       '</div>').join('') + '</div>' : '') +
-    (outros.length ? '<div class="secao"><h2>Vencidos ou cancelados</h2></div><div class="card">' + outros.map(p =>
+    (outros.length ? '<div class="secao"><h2>' + (outros.some(_p10Recusado) ? 'Vencidos, recusados ou cancelados' : 'Vencidos ou cancelados') + '</h2></div><div class="card">' + outros.map(p =>
       '<div class="doc"><span class="ic">—</span><span style="min-width:0;flex:1"><span class="nm">' + esc(p.documento_nome || '') + '</span>' +
-      '<span class="dt">' + (p.estado === 'expirado' ? 'O prazo venceu em ' + esc(dt(p.expira_em)) + ' — peça à Proper para enviar de novo.' : 'Cancelado pela Proper' + (p.motivo_cancelamento ? ' — ' + esc(p.motivo_cancelamento) : '') + '.') + '</span></span></div>').join('') + '</div>' : '');
+      '<span class="dt">' + (_p10Recusado(p) ? 'Você não concordou com este termo em ' + esc(dt(p.cancelado_em)) + esc(String(p.motivo_cancelamento).slice(21)) + '.' : p.estado === 'expirado' ? 'O prazo venceu em ' + esc(dt(p.expira_em)) + ' — peça à Proper para enviar de novo.' : 'Cancelado pela Proper' + (p.motivo_cancelamento ? ' — ' + esc(p.motivo_cancelamento) : '') + '.') + '</span></span></div>').join('') + '</div>' : '');
   ligarDocs();
   $$('[data-p10abrir]').forEach(b => b.addEventListener('click', () => _p10Abrir(b)));
   $$('[data-p10assinar]').forEach(b => b.addEventListener('click', () => _p10Folha(b.dataset.p10assinar)));
+  $$('[data-p10nao]').forEach(b => b.addEventListener('click', () => _p10RecusaAbrir(b)));
+  $$('[data-p10recusa]').forEach(_p10RecusaLigar);
+}
+// PORTAL_VNOVO535 — "Não concordo": o motivo (opcional) no próprio cartão, sem janela por cima
+function _p10RecusaHtml(p){
+  const c = 'p10m_' + String(p.id).replace(/[^\w-]/g, '');
+  return '<div data-p10recusa="' + esc(p.id) + '" style="border-top:1px solid var(--line);margin-top:12px;padding-top:12px">' +
+    '<label class="rot" for="' + c + '">Conte o motivo (opcional)</label>' +
+    '<textarea id="' + c + '" rows="2" maxlength="500" style="width:100%;box-sizing:border-box;font:inherit;padding:8px">' + esc(P10.recusa.get(p.id) || '') + '</textarea>' +
+    '<div class="erro" role="alert" hidden style="margin-top:8px"></div>' +
+    '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><button type="button" class="btn sm" style="width:auto" data-r="enviar">Enviar a recusa</button>' +
+    '<button type="button" class="btn gh sm" style="width:auto" data-r="voltar">Voltar</button></div></div>';
+}
+function _p10RecusaAbrir(b){
+  const id = b.dataset.p10nao, card = b.closest('[data-pend]'), p = P10.lista.find(x => x.id === id); if (!p || !card) return;
+  if (P10.recusa.has(id)) { const t = card.querySelector('[data-p10recusa] textarea'); if (t) t.focus(); return; }
+  P10.recusa.set(id, ''); b.setAttribute('aria-expanded', 'true');
+  card.insertAdjacentHTML('beforeend', _p10RecusaHtml(p));
+  const cx = card.querySelector('[data-p10recusa]'); _p10RecusaLigar(cx); cx.querySelector('textarea').focus();
+}
+function _p10RecusaLigar(cx){
+  const id = cx.dataset.p10recusa, txt = cx.querySelector('textarea'), env = cx.querySelector('[data-r="enviar"]'), vol = cx.querySelector('[data-r="voltar"]'), err = cx.querySelector('.erro');
+  const nao = cx.closest('[data-pend]').querySelector('[data-p10nao]');
+  txt.addEventListener('input', () => { P10.recusa.set(id, txt.value); });
+  vol.addEventListener('click', () => { P10.recusa.delete(id); cx.remove(); nao.setAttribute('aria-expanded', 'false'); nao.focus(); });
+  env.addEventListener('click', async () => {
+    const p = P10.lista.find(x => x.id === id) || {};
+    env.disabled = vol.disabled = true; env.textContent = 'Enviando…'; err.hidden = true;
+    const r = await _p10Recusar(id, txt.value.trim());
+    Dados.registrarAcesso('recusou_documento', { documento_id: p.documento_id, resultado: r.status });
+    if (r.status === 401) return;                              // o login já está na tela
+    if (r.status === 200 && r.j.ok) {
+      modal('Recusa enviada', '<p>A Proper já sabe que você não concorda com este termo e vai falar com você.</p>');
+    } else if (r.status === 200 && r.j.motivo) {               // o pedido mudou no meio: a lista relida mostra como ficou
+      modal('Não foi possível registrar a recusa', '<p>' + esc(r.j.erro || 'Este pedido não está mais aberto.') + '</p>');
+    } else {
+      env.disabled = vol.disabled = false; env.textContent = 'Enviar a recusa';
+      err.hidden = false; err.textContent = (r.status === 0 && r.j.erro) || 'Não foi possível registrar agora. Tente de novo em instantes.';
+      return;
+    }
+    P10.recusa.delete(id);
+    await _p10AtualizarMenu();
+    if (typeof VISTA !== 'undefined' && VISTA === 'assinaturas') { try { await telaAssinaturas(); } catch (e) {} }
+  });
 }
 async function _p10Abrir(b){
   const id = b.dataset.p10abrir, rot = b.textContent;
@@ -2755,8 +2828,8 @@ async function _p10Abrir(b){
     const card = b.closest('[data-pend]');
     const bt = card && card.querySelector('[data-p10assinar]');
     if (bt){ bt.disabled = false; bt.removeAttribute('title'); }
-    const aviso = card && card.querySelector('.sub:last-child');
-    if (aviso && /Abra e leia/.test(aviso.textContent)) aviso.remove();
+    const aviso = card && Array.from(card.querySelectorAll('.sub')).find(x => /^Abra e leia/.test(x.textContent));   // #535: a recusa pode estar aberta embaixo dele
+    if (aviso) aviso.remove();
   }catch(e){
     if (e && e.sessao) return;         // PORTAL_V20: o login já está na tela (nada de janela por cima)
     modal('Não consegui abrir o documento', e && e.http === 404

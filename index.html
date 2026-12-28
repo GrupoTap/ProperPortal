@@ -7,7 +7,7 @@
 <meta name="color-scheme" content="light">
 <!--
   ══════════════════════════════════════════════════════════════════
-  PORTAL_VNOVO535 — "NÃO CONCORDO" NO TERMO DE DESMONTAGEM   27/12/2026
+  PORTAL_V22 — "NÃO CONCORDO" NO TERMO DE DESMONTAGEM   27/12/2026
   ══════════════════════════════════════════════════════════════════
   ProperCare-backlog#535. Em Assinaturas, o termo de desmontagem que espera o
   cliente ganha "Não concordo", com o motivo opcional. A recusa vai para o banco
@@ -156,7 +156,7 @@
   PORTAL DO CLIENTE — Proper Compressores                        15/08/2026
   portal.propercompressores.com.br
 
-  build PORTAL_V21 · 16/11/2026
+  build PORTAL_V22 · 16/11/2026
   (contém o PORTAL_V18 · 27/09/2026)
   (contém o PORTAL_V17 · 26/09/2026)
   (contém o PORTAL_V16 · 26/09/2026)
@@ -2704,7 +2704,7 @@ async function _p10Assinar(corpo){
   return { status: r.status, j: j || {} };
 }
 
-// PORTAL_VNOVO535 — a recusa do termo de desmontagem: o banco confere quem pode (os mesmos logins que assinam)
+// PORTAL_V22 — a recusa do termo de desmontagem: o banco confere quem pode (os mesmos logins que assinam)
 async function _p10Recusar(id, motivo){
   let r = null, j = {};
   try{
@@ -2776,7 +2776,7 @@ async function telaAssinaturas(){
   $$('[data-p10nao]').forEach(b => b.addEventListener('click', () => _p10RecusaAbrir(b)));
   $$('[data-p10recusa]').forEach(_p10RecusaLigar);
 }
-// PORTAL_VNOVO535 — "Não concordo": o motivo (opcional) no próprio cartão, sem janela por cima
+// PORTAL_V22 — "Não concordo": o motivo (opcional) no próprio cartão, sem janela por cima
 function _p10RecusaHtml(p){
   const c = 'p10m_' + String(p.id).replace(/[^\w-]/g, '');
   return '<div data-p10recusa="' + esc(p.id) + '" style="border-top:1px solid var(--line);margin-top:12px;padding-top:12px">' +
